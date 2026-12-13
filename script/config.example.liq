@@ -1,10 +1,15 @@
 # Liquidsoap 2.4.6. Paths are absolute; restart the service after editing.
+# Library root: bg/ and programme/<id>/; schedule: programme/programme.json.
 stream_dir = "/var/lib/muronaar/videos"
 stream_bgsound = "https://station.waveradio.org/provodach"
 stream_port = 8900
 # Optional built-in HTTP origin port (disabled in file-only mode).
 stream_hls_port = 8088
 output_hls_dir = "/tmp/muronaar"
+# Daily schedule reload, in the server process timezone (HH:MM or HH:MM:SS).
+programme_reload_time = "04:20"
+# The service user needs write permission; the installer creates a tmpfiles rule.
+stream_status_file = "/run/muronaar.json"
 
 # true: 1080p + 720p + 480p + 240p; false: one stream at stream_main_size.
 stream_multi = false

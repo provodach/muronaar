@@ -1,5 +1,6 @@
 #!/usr/bin/env liquidsoap
 %include "config.liq"
+%include "util/programme.liq"
 
 if not list.mem(stream_main_size, [1080, 720, 480, 240]) then
   error.raise(error.invalid, "stream_main_size must be 1080, 720, 480 or 240")
@@ -134,7 +135,7 @@ list.iter(cleanup_hls_file, file.ls(output_hls_dir))
 
 # The 2.4.6 canvas decoder fits coded dimensions but ignores non-square pixels.
 # Probe during request preparation, never in the synchronous playback callback.
-def background_geometry(~metadata:_, filename) =
+def file_geometry(~metadata:_, filename) =
   try
     result = process.run("timeout 5s ffprobe -v error -select_streams v:0 -show_entries stream=width,height,sample_aspect_ratio -of csv=p=0 #{process.quote(filename)}")
     if result.status != "exit" or result.status.code != 0 then
@@ -162,53 +163,72 @@ def background_geometry(~metadata:_, filename) =
       ("muronaar_y", string(int((float(program_height) - float(program_height) * sy) / 2.0)))
     ]
   catch _ do
-    log("Cannot probe background video geometry: #{filename}; using decoder proportions")
+    log("Cannot probe video geometry: #{filename}; using decoder proportions")
     []
   end
 end
-decoder.metadata.add("muronaar_geometry", background_geometry)
+decoder.metadata.add("muronaar_geometry", file_geometry)
 
 # Select ONLY video at the source boundary: files are decoded without audio.
 # Shuffle each complete round without repeats; rescan the directory each round.
 files = playlist(
   id="background_files", mode="randomize", loop=true,
   reload=1, reload_mode="rounds", prefetch=1,
-  stream_dir
+  "#{stream_dir}/bg"
 )
 files_video = source.tracks(files).video
 files = source({video=files_video, metadata=track.metadata(files_video), track_marks=track.track_marks(files_video)})
-background_transform = ref({sx=1.0, sy=1.0, x=0, y=0})
-files.on_track(synchronous=true, fun (m) -> begin
-  background_transform := {
-    sx=float_of_string(default=1.0, m["muronaar_xscale"]),
-    sy=float_of_string(default=1.0, m["muronaar_yscale"]),
-    x=int_of_string(default=0, m["muronaar_x"]),
-    y=int_of_string(default=0, m["muronaar_y"])
-  }
-end)
-# Flatten decoder image fragments into the full-size canvas before scaling.
-# This avoids passing their narrow/unaligned strides to libswscale.
-files = video.viewport(width=program_width, height=program_height, files)
-files = video.render(transparent=false, files)
-# video.resize reuses its scaler; video.scale constructs one on every frame.
-files = video.resize(proportional=false,
-  width={max(1, int(float(program_width) * background_transform().sx + 0.5))},
-  height={max(1, int(float(program_height) * background_transform().sy + 0.5))},
-  x={background_transform().x}, y={background_transform().y}, files)
-files = video.viewport(width=program_width, height=program_height, files)
-files = video.render(transparent=false, files)
+# Use the same SAR correction for silent background and programmes with audio.
+def fit_file_video(s) =
+  transform = ref({sx=1.0, sy=1.0, x=0, y=0})
+  s.on_track(synchronous=true, fun (m) -> begin
+    transform := {
+      sx=float_of_string(default=1.0, m["muronaar_xscale"]),
+      sy=float_of_string(default=1.0, m["muronaar_yscale"]),
+      x=int_of_string(default=0, m["muronaar_x"]),
+      y=int_of_string(default=0, m["muronaar_y"])
+    }
+  end)
+  # Flatten decoder image fragments into the full-size canvas before scaling.
+  # This avoids passing their narrow/unaligned strides to libswscale.
+  s = video.viewport(width=program_width, height=program_height, s)
+  s = video.render(transparent=false, s)
+  # video.resize reuses its scaler; video.scale constructs one on every frame.
+  s = video.resize(proportional=false,
+    width={max(1, int(float(program_width) * transform().sx + 0.5))},
+    height={max(1, int(float(program_height) * transform().sy + 0.5))},
+    x={transform().x}, y={transform().y}, s)
+  s = video.viewport(width=program_width, height=program_height, s)
+  s = video.render(transparent=false, s)
+  s
+end
+files = fit_file_video(files)
 files = mksafe(files)
 
 # FFmpeg autodetects AAC/ADTS as well as MP3. Both retry independently;
 # the AAC URL has priority, with MP3 and finally silence as fallbacks.
+background_wanted = ref(false)
+
 def radio_input(source_id, source_url) =
   s = input.http(
-    id=source_id, self_sync=true, timeout=10.0, max_buffer=stream_buffer,
+    id=source_id, start=false, self_sync=true, timeout=10.0, max_buffer=stream_buffer,
     new_track_on_metadata=false, source_url
   )
+  radio_source = s
   s = source({audio=source.tracks(s).audio})
   clock.assign_new(id="#{source_id}_clock", [s])
-  buffer(buffer=1.0, max=stream_buffer, s)
+  bridge = buffer(buffer=1.0, max=stream_buffer, s)
+  # Network start/stop may block: keep it off the video output clock.
+  thread.run(every=0.25, fast=false, fun () -> begin
+    if background_wanted() and not radio_source.is_started() then
+      radio_source.start()
+    elsif not background_wanted() and radio_source.is_started() then
+      radio_source.stop()
+      # Discard the old radio tail before the next background session.
+      ignore(bridge.seek(1000000.0))
+    end
+  end)
+  bridge
 end
 radio = fallback(
   id="background_radio", track_sensitive=false,
@@ -216,6 +236,14 @@ radio = fallback(
    radio_input("radio_mp3", "#{stream_bgsound}.mp3"), blank()]
 )
 background = source.mux.video(video=files, radio)
+background.on_frame(synchronous=true, {background_wanted := true})
+background = metadata.map(insert_missing=true, fun (_) -> [("muronaar_state", "bg")], background)
+
+programmes = programme.controller(fit_video=fit_file_video, reload_time=programme_reload_time, stream_dir)
+programmes.on_frame(synchronous=true, {background_wanted := false})
+# Programmes are fallible outside their windows; the inner switch retains the
+# final programme file through EOF. This outer fallback cuts into bg immediately.
+automation = fallback(id="automation", track_sensitive=false, [programmes, background])
 
 # Isolate RTMP reads on their own clock: even a half-open connection must
 # never block the HLS clock. The bounded bridge becomes unavailable on underrun.
@@ -230,6 +258,11 @@ live = input.ffmpeg(
 clock.assign_new(id="rtmp_clock", [live])
 live = buffer(id="rtmp_bridge", buffer=1.0, max=stream_buffer, live)
 live = video.resize(width=program_width, height=program_height, proportional=true, live)
+live = metadata.map(insert_missing=true, fun (_) -> [("muronaar_state", "live")], live)
+live.on_frame(synchronous=true, fun () -> begin
+  background_wanted := false
+  programmes.preempt()
+end)
 
 # Overlay once on the common program, so background and RTMP share the logo.
 # Installed layout: <install-dir>/assets; repository layout: ../assets.
@@ -257,12 +290,51 @@ end
 
 # Switch decoded frames once for all variants. Each encoder keeps its state
 # across source changes; all active outputs share timestamps and GOP cadence.
-program = fallback(id="program", track_sensitive=false, [live, background])
+program = fallback(id="program", track_sensitive=false, [live, automation])
 program = add_stream_logo(program)
 # Composite once, rather than re-rendering the same layers in each encoder.
 program = video.render(transparent=false, program)
 clock.assign_new(id="program_clock", sync="cpu", [program])
-program.on_track(synchronous=false, fun (_) -> log("Program source/track changed"))
+
+# Observe metadata AFTER the final live/automation selection, never on a
+# prefetched playlist. Native JSON handles Unicode, quotes and backslashes.
+current_status = ref({state="", current_video=""})
+program.on_metadata(synchronous=true, fun (m) -> begin
+  state = m["muronaar_state"]
+  if list.mem(state, ["bg", "programme", "live"]) then
+    current_status := {state=state,
+      current_video=if state == "programme" then path.remove_extension(path.basename(m["filename"])) else "" end}
+  end
+end)
+# Disk writes stay off the output clock. A pre-created /run file can be written
+# by the service without granting it permission to rename files in /run itself.
+last_status = ref("")
+status_error = ref(false)
+thread.run(every=0.25, fast=false, fun () -> begin
+  status = current_status()
+  if status.state != "" then
+    payload = json.stringify(compact=true, status) ^ "\n"
+    if payload != last_status() then
+      try
+        file.write(data=payload, stream_status_file)
+        last_status := payload
+        status_error := false
+      catch err do
+        if not status_error() then
+          log("Cannot write stream status to #{stream_status_file}: #{error.message(err)}")
+          status_error := true
+        end
+      end
+    end
+  end
+end)
+program.on_track(synchronous=false, fun (m) -> begin
+  if m["programme_id"] != "" then
+    log("Programme #{m[\"programme_id\"]}: #{m[\"programme_title\"]}; file=#{m[\"filename\"]}")
+  else
+    log("Program source/track changed")
+  end
+end)
 
 # Delegate segmentation to FFmpeg's HLS muxer. Liquidsoap's MP4 HLS splitter
 # put audio samples into EXT-X-MAP init files, breaking late joins in VLC.

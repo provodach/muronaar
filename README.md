@@ -12,7 +12,8 @@ Muronaar is a continuous video broadcast service built with Liquidsoap 2.4.6.
 It loops videos from a directory, discards their original audio and adds an
 Internet radio soundtrack. When an OBS publisher connects through nginx RTMP,
 its video **and audio** replace the background. Disconnecting returns to the
-background without restarting the HLS outputs.
+scheduled programme or background without restarting the HLS outputs. Daily
+programmes play shuffled video playlists with their original audio.
 
 One decoded program feeds either one H.264 encoder (1080p by default) or four
 encoders: 1080p, 720p, 480p and 240p at 30 fps,
@@ -23,7 +24,8 @@ A startup probe checks the selected encoding sessions using the same
 Liquidsoap executable and FFmpeg libraries as the service.
 
 ```text
-video library + radio ─┐
+bg/ videos + radio ────┐
+scheduled programmes ─┤
                        ├─ Liquidsoap ─ HLS files ─ nginx static ─ viewers
 OBS ─ nginx RTMP/auth ─┘
 ```
@@ -36,15 +38,19 @@ assets/
   stream-logo.png        Broadcast overlay
 script/
   muronaar.liq           Broadcast, encoder detection and HLS files
+  util/
+    programme.liq        Daily schedule validation and programme playlists
   config.example.liq     Public example configuration
   config.liq             Your private settings (ignored by git)
 dist/
   install.sh             Installer for /opt/muronaar and systemd
   muronaar.service       systemd unit template
+  muronaar.tmpfiles.conf Writable status file recreated on boot
   nginx/                 Key-free nginx templates for RTMP, auth and static HLS
 test/
   benchmark_presets.py   Optional CPU/quality benchmark
   install.sh             Installer smoke test (temporary files only)
+  programme.py           Schedule validation and optional local HLS integration test
 ```
 
 ## Requirements
@@ -107,7 +113,7 @@ unset OBS_STREAM_KEY
 
 Paths must be absolute and contain no spaces or special characters.
 The Bash installer copies files and substitutes nginx/systemd templates. It
-installs `muronaar.liq`, `config.liq` and `nginx/` into `--dir`, and the generated
+installs `muronaar.liq`, `util/programme.liq`, `config.liq` and `nginx/` into `--dir`, and the generated
 unit into `/etc/systemd/system/muronaar.service`. Internal ports come from the
 selected config; nginx's public RTMP/auth ports remain 1935/18935.
 
@@ -118,7 +124,8 @@ Configuration is selected in this order:
 3. `script/config.example.liq`, copied as the installed `config.liq`.
 
 All existing settings are preserved **except `output_hls_dir`**, which is always
-set to `--hls-dir`. You can also copy the example to `script/config.liq` and edit
+set to `--hls-dir`. Missing `programme_reload_time` and `stream_status_file` settings
+are added with their defaults when upgrading. You can also copy the example to `script/config.liq` and edit
 it before installation. That private file is excluded by `.gitignore`; if already
 tracked in an existing repository, untrack it with `git rm --cached script/config.liq`.
 
@@ -149,11 +156,13 @@ integers for `stream_port` and `stream_hls_port` so the installer can read them.
 
 | Setting | Shipped default | Meaning |
 | --- | --- | --- |
-| `stream_dir` | `/var/lib/muronaar/videos` | Background video library; shuffled without repeats within each round, rescanned after every round |
+| `stream_dir` | `/var/lib/muronaar/videos` | Library root containing `bg/` and `programme/` (see below) |
 | `stream_bgsound` | `https://station.waveradio.org/provodach` | Background radio URL; AAC first, URL + `.mp3` as a fallback |
 | `stream_port` | `8900` | Internal Liquidsoap RTMP listener |
 | `stream_hls_port` | `8088` | Optional built-in HTTP origin port; disabled by default |
 | `output_hls_dir` | `/tmp/muronaar` | Working HLS files, also used in file-only mode |
+| `programme_reload_time` | `"04:20"` | Daily schedule reread in server local time; `HH:MM` or `HH:MM:SS` |
+| `stream_status_file` | `"/run/muronaar.json"` | Current encoder source as JSON; writable by the service user |
 | `stream_multi` | `false` | `true`: encode all four resolutions; `false`: encode only `stream_main_size` |
 | `stream_main_size` | `1080` | Single-output resolution: `1080`, `720`, `480` or `240`; ignored in multi-output mode |
 | `stream_buffer` | `3.0` | Maximum buffering for network-source bridges, seconds |
@@ -183,6 +192,122 @@ the video library.
 There is no OBS key in Liquidsoap. nginx checks the key and pushes the authorized
 stream to `/live/muronaar`, a fixed internal stream name. If you change either
 Liquidsoap port, rerun the installer and reload nginx after updating the service.
+
+## Daily programmes
+
+`stream_dir` is the library root. **When updating from the old layout, move
+background videos into its `bg/` subdirectory.** The background playlist scans
+only `bg/`, shuffles without repeats within each round, and rescans after each round.
+
+```text
+/mnt/storage/srv/video/provodach/   # stream_dir
+  bg/
+    background-one.mp4
+    background-two.mp4
+  programme/
+    programme.json
+    rytp/
+      episode-one.mp4
+      episode-two.mp4
+    documentaries/
+      episode.mp4
+```
+
+Example `programme/programme.json`:
+
+```json
+[
+  {
+    "id": "rytp",
+    "air_time": [
+      {"time_from": "18:00:00", "time_to": "20:00:00"},
+      {"time_from": "22:00:00", "time_to": "23:00:00"}
+    ],
+    "title": "RYTP hour",
+    "description": "A selection of our favourite videos."
+  }
+]
+```
+
+All five fields are required. `id`, `title` and `description` are strings;
+`air_time` is an array of objects with required `time_from` and `time_to` strings.
+An empty `air_time` array disables that programme. `id` names a directory directly inside
+`programme/`; use ASCII letters, digits, `_` or `-`. Times use `HH:MM:SS`, from
+`00:00:00` through `23:59:59`, and repeat every day in the **server process's
+local timezone**. The start is included and the end excluded. An interval such
+as `23:00:00`–`01:00:00` crosses midnight. Equal start/end times and overlapping
+intervals make the schedule invalid, including overlaps across midnight. Each programme can have several non-overlapping intervals in `air_time`.
+
+The schedule is read at startup and once each day at `programme_reload_time`
+(04:20 by default). A running server that misses the exact second checks it on
+the next scheduler tick after that time. The file is compared with the previous
+contents; changes rebuild and prepare the programme playlists off the output
+clock, then replace the schedule without restarting HLS. A changed schedule
+applies immediately once prepared, including when a programme is playing.
+
+If the file is absent, empty, unreadable, contains invalid JSON or invalid
+entries, or contains `[]`, the schedule is treated as empty and the background
+plays. Validation errors (including missing programme directories and overlapping
+slots) are logged without stopping the broadcast. The same rule applies to
+startup and daily reload: a bad schedule replaces the previous schedule with
+background-only playback. A later valid file is picked up on the next daily
+reload or restart. Empty directories or undecodable files also fall back to the
+background while unavailable.
+
+At a programme's start, its playlist interrupts the background immediately;
+background file playback pauses and both radio inputs disconnect. Programme
+files supply **both video and audio**; they use the same aspect-ratio correction,
+logo and HLS encoders as the background. Each programme shuffles its files once
+per round and rescans its directory at the end of the round. Passive playlists
+prepare a request ahead, but do not continuously render inactive video sources.
+
+At `time_to`, the current video finishes naturally before returning to the
+background and reconnecting the radio. This can delay the following programme
+if its slot starts while the previous programme's final video is still playing.
+Background playback resumes from its paused position. Allow for the usual radio
+connection/buffering time when its soundtrack resumes.
+
+OBS retains highest priority. Its video and audio interrupt either a programme
+or the background; the background radio is also stopped during live broadcasting.
+All file playback pauses while OBS is selected. On return, the current schedule
+and server time are checked again: a programme still within its slot resumes
+from its paused position; an expired slot is discarded in favour of the current
+programme or background. The old programme's finish-the-file rule does not keep
+an expired programme on air after OBS disconnects.
+
+The schedule controls source selection on the encoder. Viewers see the same
+change later according to HLS segment and player buffering latency.
+
+## Current status
+
+The default `stream_status_file` is `/run/muronaar.json`:
+
+```json
+{"state":"programme","current_video":"episode-one"}
+```
+
+The nginx `hls.conf` template exposes this file at `/vod/status.json` with
+`Content-Type: application/json`, CORS and `Cache-Control: no-store`. The
+installer renders its file path from `stream_status_file`.
+
+`state` is `bg`, `programme` or `live`. For programmes, `current_video` is the
+filename without its directory and final extension. For background and live
+sources it is an empty string. Native Liquidsoap JSON serialization preserves
+Unicode and escapes filenames correctly. Status follows the actual selected
+encoder source (before HLS/player buffering), and is written off-clock within
+approximately 250 ms of a source or programme-video change.
+
+The installer installs `/etc/tmpfiles.d/muronaar.conf` and runs
+`systemd-tmpfiles --create` to give the selected service user ownership of the
+status file. The rule recreates it after reboot, when `/run` is cleared.
+Changing `stream_status_file` requires rerunning the installer to update that
+rule. When starting Liquidsoap directly, choose a writable path or create the
+default file and grant the Liquidsoap user write permission yourself.
+
+Writes to the pre-created file are in place, because the service cannot rename
+files directly in `/run`. A concurrent reader should retry a read if it sees an
+empty or incomplete JSON document. The file records the last broadcast state;
+check systemd to determine whether the service is currently running.
 
 ## nginx
 
@@ -273,13 +398,24 @@ bash -n dist/install.sh
 bash test/install.sh
 [[ -f script/config.liq ]] || cp script/config.example.liq script/config.liq
 liquidsoap --check script/muronaar.liq
+python3 test/programme.py
+# Optional: ~1 minute, local HTTP radio and software-encoded 240p HLS.
+python3 test/programme.py --integration
+python3 test/programme.py --runtime
+python3 test/programme.py --fallback
+# Exercise clips from an existing library without changing its schedule/files:
+python3 test/programme.py --integration --media-dir /home/namikiri/tmp/stream
 ```
 
 The installer smoke test uses temporary directories outside the checkout.
 Local configuration, Python caches and generated/test-output directories are
 excluded by `.gitignore`. The optional Python script `test/benchmark_presets.py`
 measures software encoder CPU cost and SSIM; Python is not used by the installer.
+Schedule tests use temporary directories outside the checkout; failed test
+directories are retained there for diagnosis. Run them with the same Liquidsoap
+2.4.6 executable as the service (`--liquidsoap /path/to/liquidsoap` if needed).
 
 References: [Liquidsoap 2.4.6](https://www.liquidsoap.info/doc-2.4.6/documentation),
+[Liquidsoap switches](https://www.liquidsoap.info/doc-2.4.6/reference/source-track-processing#switch),
 [nginx static file mapping](https://nginx.org/en/docs/http/ngx_http_core_module.html#alias),
 [nginx RTMP directives](https://github.com/arut/nginx-rtmp-module/wiki/Directives).
