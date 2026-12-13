@@ -63,15 +63,18 @@ if grep -REq '@[A-Z_]+@' "$work/app/nginx" "$work/muronaar.service"; then exit 1
 [[ $(stat -c '%a' "$work/app/nginx/http.conf") == 600 ]]
 # Existing installed settings win over the example; only the HLS path changes.
 printf '\n# private setting preserved\n' >> "$work/app/config.liq"
-sed -i '/^programme_reload_time =/d; /^stream_status_file =/d' "$work/app/config.liq"
+sed -i '/^programme_reload_time =/d; /^stream_status_file =/d; /^stream_radio_tag_file =/d' "$work/app/config.liq"
 run_install "$work/hls-new"
 grep -Fq 'programme_reload_time = "04:20"' "$work/app/config.liq"
 grep -Fq 'stream_status_file = "/run/muronaar.json"' "$work/app/config.liq"
+grep -Fq 'stream_radio_tag_file = "/opt/wavemanager/share/runtime/tags/provodach.tag"' "$work/app/config.liq"
+sed -i 's|/opt/wavemanager/share/runtime/tags/provodach.tag|/custom/radio.tag|' "$work/app/config.liq"
 sed -i 's|/run/muronaar.json|/var/run/muronaar.json|' "$work/app/config.liq"
 run_install "$work/hls-new"
 grep -Fq 'stream_status_file = "/run/muronaar.json"' "$work/app/config.liq"
 grep -Fq "f /run/muronaar.json 0644 $user $group - -" "$work/muronaar.tmpfiles.conf"
 
+grep -Fq 'stream_radio_tag_file = "/custom/radio.tag"' "$work/app/config.liq"
 grep -Fq '# private setting preserved' "$work/app/config.liq"
 grep -Fq "output_hls_dir = \"$work/hls-new\"" "$work/app/config.liq"
 [[ $(sort -u "$work/systemctl.log") == daemon-reload ]]

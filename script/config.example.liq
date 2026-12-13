@@ -2,6 +2,8 @@
 # Library root: bg/ and programme/<id>/; schedule: programme/programme.json.
 stream_dir = "/var/lib/muronaar/videos"
 stream_bgsound = "https://station.waveradio.org/provodach"
+# Plain-text current radio track, read off-clock while background is selected.
+stream_radio_tag_file = "/opt/wavemanager/share/runtime/tags/provodach.tag"
 stream_port = 8900
 # Optional built-in HTTP origin port (disabled in file-only mode).
 stream_hls_port = 8088

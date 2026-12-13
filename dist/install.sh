@@ -79,6 +79,7 @@ sed -E "s|^[[:space:]]*output_hls_dir[[:space:]]*=.*$|output_hls_dir = \"$hls_di
 # Add new settings when upgrading an existing private config.
 grep -Eq '^[[:space:]]*programme_reload_time[[:space:]]*=' "$work/config.liq" || printf '\nprogramme_reload_time = "04:20"\n' >> "$work/config.liq"
 grep -Eq '^[[:space:]]*stream_status_file[[:space:]]*=' "$work/config.liq" || printf '\nstream_status_file = "/run/muronaar.json"\n' >> "$work/config.liq"
+grep -Eq '^[[:space:]]*stream_radio_tag_file[[:space:]]*=' "$work/config.liq" || printf '\nstream_radio_tag_file = "/opt/wavemanager/share/runtime/tags/provodach.tag"\n' >> "$work/config.liq"
 # Migrate only the old default; preserve custom status paths.
 sed -i -E 's|^([[:space:]]*stream_status_file[[:space:]]*=[[:space:]]*)"/var/run/muronaar.json"|\1"/run/muronaar.json"|' "$work/config.liq"
 status_file=$(sed -nE 's|^[[:space:]]*stream_status_file[[:space:]]*=[[:space:]]*"([^"]+)".*$|\1|p' "$work/config.liq")

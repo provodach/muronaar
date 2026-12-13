@@ -124,7 +124,7 @@ Configuration is selected in this order:
 3. `script/config.example.liq`, copied as the installed `config.liq`.
 
 All existing settings are preserved **except `output_hls_dir`**, which is always
-set to `--hls-dir`. Missing `programme_reload_time` and `stream_status_file` settings
+set to `--hls-dir`. Missing `programme_reload_time`, `stream_status_file` and `stream_radio_tag_file` settings
 are added with their defaults when upgrading. You can also copy the example to `script/config.liq` and edit
 it before installation. That private file is excluded by `.gitignore`; if already
 tracked in an existing repository, untrack it with `git rm --cached script/config.liq`.
@@ -157,6 +157,7 @@ integers for `stream_port` and `stream_hls_port` so the installer can read them.
 | Setting | Shipped default | Meaning |
 | --- | --- | --- |
 | `stream_dir` | `/var/lib/muronaar/videos` | Library root containing `bg/` and `programme/` (see below) |
+| `stream_radio_tag_file` | `"/opt/wavemanager/share/runtime/tags/provodach.tag"` | Plain-text current radio track; must be readable by the service user |
 | `stream_bgsound` | `https://station.waveradio.org/provodach` | Background radio URL; AAC first, URL + `.mp3` as a fallback |
 | `stream_port` | `8900` | Internal Liquidsoap RTMP listener |
 | `stream_hls_port` | `8088` | Optional built-in HTTP origin port; disabled by default |
@@ -283,19 +284,29 @@ change later according to HLS segment and player buffering latency.
 The default `stream_status_file` is `/run/muronaar.json`:
 
 ```json
-{"state":"programme","current_video":"episode-one"}
+{"state":"programme","title":"Потехе — сас","description":"A selection of videos.","media":"episode-one.mp4"}
 ```
 
 The nginx `hls.conf` template exposes this file at `/vod/status.json` with
 `Content-Type: application/json`, CORS and `Cache-Control: no-store`. The
 installer renders its file path from `stream_status_file`.
 
-`state` is `bg`, `programme` or `live`. For programmes, `current_video` is the
-filename without its directory and final extension. For background and live
-sources it is an empty string. Native Liquidsoap JSON serialization preserves
-Unicode and escapes filenames correctly. Status follows the actual selected
-encoder source (before HLS/player buffering), and is written off-clock within
-approximately 250 ms of a source or programme-video change.
+| State | `title` | `media` | `description` |
+| --- | --- | --- | --- |
+| `bg` | `Радио «Проводач»` | Current radio track from `stream_radio_tag_file` | Empty |
+| `live` | `прямое вещание` | Empty | Empty |
+| `programme` | Programme title from the schedule | Playing file basename, including extension | Programme description from the schedule |
+
+The `media` field replaces the former `current_video` field. Native Liquidsoap
+JSON serialization preserves Unicode and escapes titles and filenames correctly.
+Status follows the actual selected encoder source (before HLS/player buffering),
+not prefetched files. The off-clock poll runs every 250 ms and writes only when
+the JSON changes. During background playback it also rereads the plain-text radio
+tag independently of video changes, trimming leading/trailing whitespace. An
+unreadable or missing tag produces empty `media`, logs the error once, and is
+retried on subsequent polls; recovery is automatic. Grant the service user read
+and directory traversal access to the configured tag path. File reads and status
+writes never run in the synchronous output callback.
 
 The installer installs `/etc/tmpfiles.d/muronaar.conf` and runs
 `systemd-tmpfiles --create` to give the selected service user ownership of the
@@ -390,6 +401,35 @@ outputs can exceed a small CPU's real-time budget. Thread count does not cap CPU
 usage. Monitor `Latency is too high` in the journal; use single-output mode or
 reduce preset complexity if needed. In single-output mode, processing uses the
 selected resolution throughout, avoiding an unnecessary intermediate 1080p frame.
+
+## Preparing programme files offline
+
+`tools/transcode-programme.sh` converts a local library using FFmpeg 8+ and
+H.264 NVENC. It defaults to `/mnt/ext/tmp/programme/rytp` as input and a separate
+`/mnt/ext/tmp/programme/rytp-h264` output directory:
+
+```bash
+./tools/transcode-programme.sh
+# Optional: lower the maximum size or specify different directories.
+./tools/transcode-programme.sh --height 720 /path/to/rytp /path/to/rytp-h264
+```
+
+Output is MP4, H.264 High/yuv420p, 30 fps, up to 1920×1080 (1280×720 with
+`--height 720`), and AAC 128 kbit/s, 48 kHz stereo. Display proportions are
+preserved with square pixels, without upscaling smaller sources. Silent videos
+receive a silent audio track. NVENC uses preset p5 and VBR/CQ 20 with an
+8 Mbit/s maximum rate; input decoding and scaling use the CPU.
+
+The script recursively preserves directory structure and basenames, rejects
+output-name collisions, checks NVENC before encoding, and runs one conversion
+at a time. Originals are never modified. Completed MP4 files appear only after
+successful encoding and probing; interrupted temporary files are removed.
+Existing output files are skipped, so an interrupted batch can be rerun. To
+change settings for an existing conversion, choose a new output directory.
+Errors and FFmpeg progress are recorded in the sibling `OUTPUT.logs` directory;
+the batch continues after individual failures and exits nonzero if any fail.
+Upload the converted media separately; the script does not deploy media or
+restart the broadcaster.
 
 ## Development checks
 

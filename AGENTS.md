@@ -82,6 +82,7 @@ See all literals and defaults in `script/config.example.liq`:
   `/tmp` is not guaranteed to be tmpfs on every installation; verify the mount.
 - `programme_reload_time="04:20"`: daily server-local reload; HH:MM or HH:MM:SS.
 - `stream_status_file="/run/muronaar.json"`: pre-created writable JSON status.
+- `stream_radio_tag_file="/opt/wavemanager/share/runtime/tags/provodach.tag"`: readable plain-text radio track title.
 - `stream_multi=false`: one rendition; true enables **four**, not three.
 - `stream_main_size=1080`: single-rendition height, 1080/720/480/240 only.
 - `stream_buffer`, `stream_timeout`: input buffering / dead publisher timeout.
@@ -198,12 +199,16 @@ OCaml/mm packages without a separately agreed task.
 
 ## Status, nginx and installation
 
-Native Liquidsoap JSON writes `{ "state": "bg|programme|live", "current_video":
-"..." }` on change from an off-clock poll. For programme, current_video is the
-basename without the final extension; empty for bg/live. Metadata is observed
-**after final source selection**, not on prefetched requests. Status is written
-in-place because the service cannot rename into /run; readers should retry a
-partial JSON read. Last status alone does not establish service health.
+Native Liquidsoap JSON writes `state`, `title`, `description` and `media` on
+change from an off-clock poll. `state` is bg/programme/live. For bg, title is
+`Радио «Проводач»` and media is trimmed text from stream_radio_tag_file, reread
+every 250 ms; unreadable/missing tags yield empty media and recover automatically.
+For live, title is `прямое вещание`, media/description are empty. For programme,
+title/description come from schedule metadata and media is the playing basename
+including extension. This replaces the former current_video field. Metadata is
+observed **after final source selection**, not on prefetched requests. Status is
+written in-place because the service cannot rename into /run; readers should
+retry a partial JSON read. Last status alone does not establish service health.
 
 Use `/run`, not legacy `/var/run`, in new defaults. tmpfiles pre-creates the status
 file with service ownership and 0644. The installer migrates only the old default

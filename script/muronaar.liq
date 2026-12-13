@@ -298,22 +298,43 @@ clock.assign_new(id="program_clock", sync="cpu", [program])
 
 # Observe metadata AFTER the final live/automation selection, never on a
 # prefetched playlist. Native JSON handles Unicode, quotes and backslashes.
-current_status = ref({state="", current_video=""})
+current_status = ref({state="", title="", description="", media=""})
 program.on_metadata(synchronous=true, fun (m) -> begin
   state = m["muronaar_state"]
   if list.mem(state, ["bg", "programme", "live"]) then
     current_status := {state=state,
-      current_video=if state == "programme" then path.remove_extension(path.basename(m["filename"])) else "" end}
+      title=if state == "bg" then "Радио «Проводач»"
+            elsif state == "live" then "прямое вещание"
+            else m["programme_title"] end,
+      description=if state == "programme" then m["programme_description"] else "" end,
+      media=if state == "programme" then path.basename(m["filename"]) else "" end}
   end
 end)
 # Disk writes stay off the output clock. A pre-created /run file can be written
 # by the service without granting it permission to rename files in /run itself.
 last_status = ref("")
 status_error = ref(false)
+radio_tag_error = ref(false)
+def read_radio_tag() =
+  try
+    title = string.trim(file.contents(stream_radio_tag_file))
+    radio_tag_error := false
+    title
+  catch err do
+    if not radio_tag_error() then
+      log("Cannot read radio tag from #{stream_radio_tag_file}: #{error.message(err)}")
+      radio_tag_error := true
+    end
+    ""
+  end
+end
 thread.run(every=0.25, fast=false, fun () -> begin
   status = current_status()
   if status.state != "" then
-    payload = json.stringify(compact=true, status) ^ "\n"
+    # Radio metadata changes independently of background-video metadata.
+    media = if status.state == "bg" then read_radio_tag() else status.media end
+    payload = json.stringify(compact=true, {state=status.state, title=status.title,
+      description=status.description, media=media}) ^ "\n"
     if payload != last_status() then
       try
         file.write(data=payload, stream_status_file)

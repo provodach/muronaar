@@ -200,6 +200,7 @@ def integration_test(binary, work, media_dir, runtime=False, fallback=False):
     config = (REPO / 'script/config.example.liq').read_text()
     for key, value in dict(stream_dir=str(library), stream_port=ingest_port,
                            stream_bgsound=f'http://127.0.0.1:{server.server_port}/radio',
+                           stream_radio_tag_file=str(work / 'radio.tag'),
                            output_hls_dir=str(work / 'hls'), stream_status_file=str(work / 'status.json'), stream_main_size=240,
                            video_encoder='software', software_preset='ultrafast').items():
         config = re.sub('^' + key + r'\s*=.*$', key + ' = ' + json.dumps(value), config, flags=re.M)
@@ -235,6 +236,9 @@ def integration_test(binary, work, media_dir, runtime=False, fallback=False):
     publisher_logs = []
     changed = False
     process = None
+    radio_tag = work / 'radio.tag'
+    radio_tag.write_text('Radio «one» — \"track\"\n')
+    tag_phase = 0
     statuses = []
     try:
         with (work / 'run.log').open('w') as log:
@@ -244,6 +248,16 @@ def integration_test(binary, work, media_dir, runtime=False, fallback=False):
             while time.time() < deadline:
                 time.sleep(0.1 if runtime else 1)
                 now = time.time()
+                if not runtime:
+                    if tag_phase == 0 and now >= start - 5:
+                        radio_tag.write_text('Radio two\n')
+                        tag_phase = 1
+                    elif tag_phase == 1 and now >= stop + 10:
+                        radio_tag.unlink()
+                        tag_phase = 2
+                    elif tag_phase == 2 and now >= stop + 12:
+                        radio_tag.write_text('Radio recovered\n')
+                        tag_phase = 3
                 if runtime:
                     if not changed and now >= origin + 16:
                         schedule.write_text(json.dumps([slot('other', origin + 21, origin + 35)]))
@@ -292,9 +306,12 @@ def integration_test(binary, work, media_dir, runtime=False, fallback=False):
             if not transitions or status['state'] != transitions[-1][1]['state']:
                 transitions.append((timestamp, status))
         assert [status['state'] for _, status in transitions] == expected, transitions
-        assert transitions[3][1]['current_video'] == 'replacement.эпизод', transitions
-        assert all(status['current_video'] == '' for _, status in status_samples
-                   if status['state'] in {'bg', 'live'}), status_samples
+        assert transitions[3][1]['media'] == 'replacement.эпизод.mp4', transitions
+        assert all(status['media'] == '' and status['title'] == 'прямое вещание'
+                   and status['description'] == '' for _, status in status_samples
+                   if status['state'] == 'live'), status_samples
+        assert all(status['title'] == 'Demo' and status['description'] == 'Integration test'
+                   for _, status in status_samples if status['state'] == 'programme'), status_samples
         assert transitions[3][0] > origin + 21 and transitions[5][0] > origin + 35, transitions
         # No radio connection while either live or a programme is selected.
         assert not any(event == 'connect' and start + 3 < timestamp < transitions[5][0] - 1
@@ -305,8 +322,14 @@ def integration_test(binary, work, media_dir, runtime=False, fallback=False):
         print('PASS: daily schedule replacement during RTMP, live priority, fresh schedule selection on return and JSON status', flush=True)
         return
     assert {s['state'] for s in statuses} == {'bg', 'programme'}, statuses
-    assert {s['current_video'] for s in statuses if s['state'] == 'programme'} == {'one', 'two'}, statuses
-    assert all(s['current_video'] == '' for s in statuses if s['state'] == 'bg'), statuses
+    assert {s['media'] for s in statuses if s['state'] == 'programme'} == {'one.mp4', 'two.mp4'}, statuses
+    assert all(s['title'] == 'Demo' and s['description'] == 'Integration test'
+               for s in statuses if s['state'] == 'programme'), statuses
+    background_statuses = [s for s in statuses if s['state'] == 'bg']
+    assert all(s['title'] == 'Радио «Проводач»' and s['description'] == ''
+               for s in background_statuses), background_statuses
+    assert {s['media'] for s in background_statuses} == {
+        'Radio «one» — \"track\"', 'Radio two', '', 'Radio recovered'}, background_statuses
     text = (work / 'run.log').read_text()
     def stamp(line):
         return datetime.datetime.strptime(line[:19], '%Y/%m/%d %H:%M:%S').timestamp()
